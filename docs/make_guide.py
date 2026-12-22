@@ -222,7 +222,8 @@ def build():
         "The screen has three numbered parts, which you use in order: "
         "<b>1</b> your photos, <b>2</b> music, and <b>3</b> making the video.", body))
     s.append(tip("The <b>yellow box</b> at the top always tells you what to do next. "
-                 "If you are ever unsure, read it."))
+                 "If you are ever unsure, read it. The <b>Help</b> button at the top right "
+                 "opens this guide."))
     s.append(PageBreak())
 
     # --- Step 2: add photos -----------------------------------------------------------------
@@ -253,18 +254,19 @@ def build():
     s.append(Paragraph("<b>To move a photo by dragging it:</b> point at the photo, press and "
                        "<b>hold down</b> the left mouse button, move the photo to its new "
                        "place, then let go. The numbers update by themselves.", body))
-    s.append(picture("04_pick_photo", max_h=2.9 * inch,
+    s.append(picture("04_pick_photo", max_h=2.35 * inch,
                      note="Click a photo (1), then use the buttons underneath (2)"))
     s.append(Paragraph("<b>Or use the buttons:</b> click a photo once so it has a blue "
                        "border (<b>1</b>). Then click a button underneath (<b>2</b>):", body))
     rows = [
         ("Turn left / Turn right", "turns a sideways photo the right way up"),
-        ("Move earlier / Move later", "moves the photo one place back or forward"),
-        ("Remove", "takes the photo out of the slideshow. It stays on your computer."),
-        ("Sort by name", "(top right) puts all the photos back in their original order"),
+        ("Move earlier / Move later", "moves it one place"),
+        ("Remove", "takes it out of the slideshow, not off your computer"),
+        ("Undo", "(top of the screen) takes back your last change"),
+        ("Sort by name", "puts the photos in file-name order"),
     ]
     t = Table([[Paragraph(f"<b>{a}</b>", body), Paragraph(c, body)] for a, c in rows],
-              colWidths=[2.55 * inch, CONTENT_W - 2.55 * inch])
+              colWidths=[2.75 * inch, CONTENT_W - 2.75 * inch])
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
                            ("LINEBELOW", (0, 0), (-1, -2), 0.5, colors.HexColor("#d9dee5")),
                            ("LEFTPADDING", (0, 0), (-1, -1), 0),
@@ -326,10 +328,10 @@ def build():
     s.append(PageBreak())
     s.append(picture("08_working", max_w=4.4 * inch, max_h=2.6 * inch,
                      note="While the video is being made. “Stop” cancels it."))
-    s.append(Paragraph(f"When it is finished, this message appears. Click "
-                       f"{b('Open folder')} to see your new video, or {b('Play it')} to "
-                       "watch it.", body))
-    s.append(picture("09_ready", max_w=3.6 * inch, max_h=1.8 * inch))
+    s.append(Paragraph(f"When it is finished, this message appears. Click {b('Play it')} to "
+                       "watch your video. The message comes back afterwards, so you can also "
+                       f"click {b('Copy to thumb drive')} (step 8).", body))
+    s.append(picture("09_ready", max_w=5.6 * inch, max_h=1.8 * inch))
     s.append(tip(f"Changed your mind about something? Make your changes and click "
                  f"{b('Save the video')} again. You can give the new video a new name, "
                  "or use the same name to replace the old one."))
@@ -341,14 +343,15 @@ def build():
                        "drive:", body))
     s.append(numbered([
         "Plug the thumb drive into the computer.",
-        f"In the {b('Your slideshow is ready!')} message, click {b('Open folder')}. "
-        "(Or open the <b>Videos</b> folder yourself.) Your video is already picked.",
-        f"<b>Right-click</b> the video (click with the right mouse button), point to "
-        f"{b('Send to')}, then click your thumb drive. It is often called "
-        "<b>USB Drive</b> or <b>Removable Disk</b>.",
-        "Wait until the copying window disappears. Large videos can take a minute or two.",
-        "Take the thumb drive out of the computer.",
+        f"In the {b('Your slideshow is ready!')} message, click {b('Copy to thumb drive')}.",
+        "Wait for the green bar to finish. Large videos can take a few minutes. "
+        "<b>Don't unplug the thumb drive yet.</b>",
+        "When the message says your video is on the thumb drive, take it out of the computer.",
     ]))
+    s.append(Paragraph("<b>To copy a video you made earlier:</b> open your <b>Videos</b> folder. "
+                       "<b>Right-click</b> the video (click with the right mouse button), point "
+                       f"to {b('Send to')}, then click your thumb drive. On Windows 11 you may "
+                       f"need to click {b('Show more options')} first.", body))
     s.append(Paragraph("<b>To play it on the TV or projector:</b> plug in the thumb drive, "
                        "choose <b>USB</b> or <b>Media</b> with the remote control, then pick "
                        "your video from the list.", body))
@@ -367,7 +370,8 @@ def build():
         f"Next time, open Slideshow Made Simple and click {b('Open a saved slideshow')}, then "
         "pick the name you saved.", body))
     s.append(tip("If you close Slideshow Made Simple without saving, it asks whether to save first. "
-                 "Click <b>“Save”</b> to keep your work."))
+                 "Click <b>“Save”</b> to keep your work, or <b>“Go back”</b> if you didn't mean "
+                 "to close it."))
 
     # --- DVD ------------------------------------------------------------------------------------------------------
     s.append(Paragraph("Making a DVD (optional)", h2))
@@ -392,6 +396,12 @@ def build():
          f"<b>“MP4 extra compatible”</b>, click {b('Done')}, then click "
          f"{b('Save the video')} again and copy the new video to the thumb drive. "
          "If it still won't play, try <b>“AVI”</b> the same way."),
+        ("A message says some photos or songs can't be found.",
+         "They were moved, or they are on a thumb drive that isn't plugged in. Plug it in "
+         f"and click {b('Look again')}. If you moved them to another folder, click "
+         f"{b('Show me the folder')} and pick it."),
+        ("I removed a photo by mistake.",
+         f"Click {b('Undo')} at the top of the screen."),
         ("A photo is sideways or upside down.",
          f"Click the photo, then click {b('Turn left')} or {b('Turn right')} until "
          "it is the right way up."),

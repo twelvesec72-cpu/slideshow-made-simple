@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from PIL import Image, ImageDraw  # noqa: E402
 import pillow_heif  # noqa: E402
+from PySide6.QtCore import QSettings  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 import app as appmod  # noqa: E402
@@ -73,11 +74,14 @@ def main():
     qapp = QApplication(sys.argv)
     # Auto-answer message boxes and remember what they said.
     said = []
-    QMessageBox.question = staticmethod(lambda *a, **k: (said.append(a[2]), QMessageBox.StandardButton.Yes)[1])
+    # Our own questions: click the first button, except close the "ready" message.
+    appmod.ask = lambda parent, text, buttons, icon=None: (
+        said.append(text), len(buttons) - 1 if "ready" in text else 0)[1]
+    # Keep the tests away from the real app's remembered folders.
+    appmod.QSettings = lambda *a: QSettings(os.path.join(folder, "test.ini"), QSettings.Format.IniFormat)
     QMessageBox.information = staticmethod(lambda *a, **k: said.append(a[2]))
     QMessageBox.warning = staticmethod(lambda *a, **k: said.append(a[2]))
     QMessageBox.critical = staticmethod(lambda *a, **k: said.append(a[2]))
-    QMessageBox.exec = lambda self: said.append(self.text())
 
     w = appmod.MainWindow()
     w.show()
@@ -97,7 +101,7 @@ def main():
     t = time.time()
     w.add_photo_folder()
     w.add_music()
-    loaded = wait_until(qapp, lambda: not w._loading() and len(w.thumbs) == 100
+    loaded = wait_until(qapp, lambda: not w.loaders and len(w.thumbs) == 100
                         and w.music_list.count() == 3)
     took = time.time() - t
     check(loaded and took < 30, f"100 photos + 3 MP3s loaded in {took:.1f} s (< 30 s)")
@@ -215,7 +219,7 @@ def main():
     wait_until(qapp, lambda: w3.progress_bar.value() > 50, 60)
     w3.cancel_export()
     wait_until(qapp, lambda: w3.worker is None, 60)
-    check(not os.path.exists(out2) and any("cancelled" in s for s in said),
+    check(not os.path.exists(out2) and any("Stopped" in s for s in said),
           "cancel deletes the partial file and says so")
 
     for win in (w, w2, w3, w4):

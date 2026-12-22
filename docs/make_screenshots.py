@@ -127,27 +127,27 @@ def main():
     settle(qapp)
     right = rect_of(w.add_music_btn.parentWidget(), w)     # the step-2 card
     shoot(w, "05_add_music", [(w.add_music_btn, "")],
-          crop=(right[0] - 30, right[1] - 30, right[2] + 60, right[3] + 60))
+          crop=(right[0] - 10, right[1] - 7, right[2] + 20, right[3] + 14))
 
     # 4. Timing
     step3 = rect_of(w.export_btn.parentWidget().parentWidget(), w)
     shoot(w, "06_timing", [(w.minus_btn, ""), (w.plus_btn, ""), (w.fit_radio, "")],
-          crop=(step3[0] - 30, step3[1] - 30, step3[2] + 60, step3[3] + 60))
+          crop=(step3[0] - 10, step3[1] - 7, step3[2] + 20, step3[3] + 14))
 
     # 5. Preview and save
     shoot(w, "07_save", [(w.preview_btn, "1"), (w.export_btn, "2")],
-          crop=(step3[0] - 30, step3[1] - 30, step3[2] + 60, step3[3] + 60))
+          crop=(step3[0] - 10, step3[1] - 7, step3[2] + 20, step3[3] + 14))
 
     # 6. While it is working
-    w.worker = object()
+    w.worker = appmod.ExportWorker(None, "", False)      # (never started)
     w.actions_panel.hide()
     w.progress_row.show()
     w.progress_bar.setValue(430)
-    w.progress_label.setText("Making video â€” 43%")
+    w.progress_label.setText("Making video — 43%")
     w._refresh()
     settle(qapp)
     shoot(w, "08_working", [(w.cancel_btn, "")],
-          crop=(step3[0] - 30, step3[1] - 30, step3[2] + 60, step3[3] + 60))
+          crop=(step3[0] - 10, step3[1] - 7, step3[2] + 20, step3[3] + 14))
     w.worker = None
     w.progress_row.hide()
     w.actions_panel.show()
@@ -156,7 +156,7 @@ def main():
     # 7. Save / open the slideshow
     top_right = rect_of(w.open_btn, w)
     shoot(w, "10_save_project", [(w.save_btn, ""), (w.open_btn, "")],
-          crop=(top_right[0] - 60, 0, w.width() - top_right[0] + 60, 120))
+          crop=(top_right[0] - 11, 0, w.width() - top_right[0] + 11, 76))
 
     # 8. More settings
     w.more_dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -169,9 +169,8 @@ def main():
     grab_message_box(
         qapp, appmod.APP_NAME,
         "Your slideshow is ready!\n\nC:\\Users\\You\\Videos\\Family Trip.mp4\n(152 MB)",
-        [("Open folder", QMessageBox.ButtonRole.AcceptRole),
-         ("Play it", QMessageBox.ButtonRole.ActionRole),
-         ("Close", QMessageBox.ButtonRole.RejectRole)], "09_ready")
+        [(label, QMessageBox.ButtonRole.ActionRole) for label in
+         ("Copy to thumb drive", "Play it", "Open folder", "Close")], "09_ready")
     grab_message_box(
         qapp, appmod.APP_NAME,
         "The DVD is ready to burn.\n\nPut a blank DVD-R or DVD+R in drive E:, then click Burn "

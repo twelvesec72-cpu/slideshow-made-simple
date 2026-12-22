@@ -13,7 +13,9 @@ How a slideshow is made, step by step:
   4. The pieces are joined into one MP4, and the music is added on top.
 """
 
+import contextlib
 import ctypes
+import io
 import json
 import os
 import re
@@ -26,7 +28,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 import pillow_heif
 
 # Teach Pillow how to open iPhone HEIC photos.
@@ -37,6 +39,7 @@ pillow_heif.register_heif_opener()
 # Fixed settings
 # ---------------------------------------------------------------------------
 
+VERSION = "1.1"
 FPS = 30                                    # frames per second in the video
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif"}
 MUSIC_EXTENSIONS = {".mp3"}
@@ -94,8 +97,17 @@ class Project:
             "music": list(self.music),
             "settings": asdict(self.settings),
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        # Write a new file first, then swap it in, so a crash or a full disk
+        # can never damage the slideshow that was saved before.
+        partial = path + ".unfinished"
+        try:
+            with open(partial, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(partial, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(partial)
+            raise
 
     @staticmethod
     def load(path):
@@ -106,13 +118,13 @@ class Project:
                 data = json.load(f)
             settings = Settings()
             for key, value in data.get("settings", {}).items():
-                if hasattr(settings, key):
+                if hasattr(settings, key) and value is not None:
                     setattr(settings, key, value)
             photos = [Photo(p["path"], int(p.get("rotation", 0)) % 360)
                       for p in data.get("photos", [])]
             music = [str(m) for m in data.get("music", [])]
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            raise ValueError(f"This file is not a Slideshow Made Simple project ({e}).")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise ValueError(f"This file is not a saved slideshow, or it is damaged ({e}).")
         return Project(photos, music, settings)
 
 
@@ -179,6 +191,24 @@ def friendly_ffmpeg_error(stderr):
 # Photos
 # ---------------------------------------------------------------------------
 
+_SRGB = ImageCms.createProfile("sRGB")
+
+
+def _to_srgb(img):
+    """Convert a photo with its own colour profile (iPhones use "Display P3") to the
+    standard colours that videos use. Without this such photos look a little dull."""
+    profile = img.info.get("icc_profile")
+    if not profile or img.mode not in ("RGB", "CMYK"):
+        return img
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        if "srgb" in ImageCms.getProfileDescription(source).lower():
+            return img
+        return ImageCms.profileToProfile(img, source, _SRGB, outputMode="RGB")
+    except (ImageCms.PyCMSError, OSError, ValueError):
+        return img                       # an odd profile is no reason to lose the photo
+
+
 def _to_rgb(img):
     """Make any photo plain RGB. See-through parts of PNGs become black."""
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
@@ -200,7 +230,7 @@ def load_upright(path, at_least=None):
             img.draft("RGB", at_least)
         img.load()
         img = ImageOps.exif_transpose(img)
-        return _to_rgb(img)
+        return _to_rgb(_to_srgb(img))
 
 
 def make_thumbnail(path, box=160):
@@ -415,6 +445,115 @@ def preflight_warnings(project, output_path, music_seconds):
 
 
 # ---------------------------------------------------------------------------
+# Drives, missing files and copying
+# ---------------------------------------------------------------------------
+
+def _drives_of_type(kind):
+    """Drive letters of one kind, e.g. ['E:']. Kinds: 2 = removable, 5 = CD/DVD."""
+    if os.name != "nt":
+        return []
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    return [f"{letter}:" for i, letter in enumerate(string.ascii_uppercase)
+            if mask & (1 << i) and ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\") == kind]
+
+
+def thumb_drives():
+    """[(drive, name)] for each thumb drive that is plugged in, e.g. [('E:', 'KINGSTON')]."""
+    found = []
+    for drive in _drives_of_type(2):
+        name = ctypes.create_unicode_buffer(64)
+        # Fails for an empty card reader, which is exactly what we want to leave out.
+        if ctypes.windll.kernel32.GetVolumeInformationW(
+                ctypes.c_wchar_p(drive + "\\"), name, len(name), None, None, None, None, 0):
+            found.append((drive, name.value))
+    return found
+
+
+def find_moved_file(path, project_path):
+    """Where a file from a saved slideshow is now, or None if it can't be found.
+
+    Looks at the saved place, next to the slideshow file, and at the same folder on
+    any thumb drive (Windows can give a drive a different letter each time)."""
+    if os.path.isfile(path):
+        return path
+    places = [os.path.join(os.path.dirname(os.path.abspath(project_path)), os.path.basename(path))]
+    drive, tail = os.path.splitdrive(path)
+    if len(drive) == 2:
+        places += [d + tail for d, _ in thumb_drives()]
+    return next((p for p in places if os.path.isfile(p)), None)
+
+
+def find_in_folder(folder, names):
+    """Look for files by name in a folder and the folders inside it.
+    Returns {lower-case name: full path}."""
+    wanted = {n.lower() for n in names}
+    found = {}
+    for here, _, files in os.walk(folder):
+        for name in files:
+            if name.lower() in wanted:
+                found.setdefault(name.lower(), os.path.join(here, name))
+        if len(found) == len(wanted):
+            break
+    return found
+
+
+@contextlib.contextmanager
+def keep_awake():
+    """Stop the computer going to sleep while a long job runs in this thread."""
+    if os.name != "nt":
+        yield
+        return
+    continuous, system_required = 0x80000000, 0x00000001
+    ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(continuous | system_required))
+    try:
+        yield
+    finally:
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(continuous))
+
+
+class FileCopier:
+    """Copies a finished video to a thumb drive. Used like SlideshowMaker: run(), cancel()."""
+
+    CHUNK = 4 * 1024 * 1024
+
+    def __init__(self, source, target, progress=None):
+        self.source, self.target = source, target
+        self.progress = progress or (lambda fraction, message: None)
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        partial = self.target + ".unfinished"
+        try:
+            size = max(1, os.path.getsize(self.source))
+            done = 0
+            with open(self.source, "rb") as src, open(partial, "wb") as dst:
+                while chunk := src.read(self.CHUNK):
+                    if self._cancel.is_set():
+                        raise ExportCancelled()
+                    dst.write(chunk)
+                    # Really write it to the drive now, so the progress bar is honest and
+                    # the drive can be unplugged as soon as we say it is finished.
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                    done += len(chunk)
+                    self.progress(min(done / size, 1.0) * 0.99, "Copying to the thumb drive")
+            os.replace(partial, self.target)
+            self.progress(1.0, "Done")
+            return []
+        except BaseException as e:
+            with contextlib.suppress(OSError):
+                os.remove(partial)
+            if isinstance(e, OSError):
+                raise ExportError("The video could not be copied. Check that the thumb drive is "
+                                  "plugged in and has room, then try again. Your video is still "
+                                  "safe on this computer.") from e
+            raise
+
+
+# ---------------------------------------------------------------------------
 # Making the video
 # ---------------------------------------------------------------------------
 
@@ -577,12 +716,13 @@ class SlideshowMaker:
     def _make_video(self, work, frames, music_seconds, output):
         settings = self.project.settings
         if settings.fit_to_music and not music_seconds:
-            raise ExportError("\"Fit to music\" is on, but there is no music.")
+            raise ExportError("The slideshow is set to last as long as the music, "
+                              "but none of the music could be opened.")
         counts = photo_frame_counts(len(frames), settings, music_seconds)
         if min(counts) < MIN_SECONDS_PER_PHOTO * FPS:
             raise ExportError(
                 f"Each photo would only show for {min(counts) / FPS:.1f} seconds. "
-                f"Add more music or turn off \"Fit to music\".")
+                f"Add more music, or choose how many seconds each photo shows.")
         fade = crossfade_frames(settings, counts)
 
         # Plan the pieces: hold photo 1, fade 1->2, hold photo 2, fade 2->3 ...
@@ -786,15 +926,7 @@ def dvd_max_seconds():
 
 def dvd_burner_drives():
     """Drive letters of CD/DVD drives, e.g. ['E:']. Empty if none is plugged in."""
-    if os.name != "nt":
-        return []
-    drives = []
-    mask = ctypes.windll.kernel32.GetLogicalDrives()
-    for i, letter in enumerate(string.ascii_uppercase):
-        if mask & (1 << i):
-            if ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\") == 5:    # 5 = CD/DVD drive
-                drives.append(f"{letter}:")
-    return drives
+    return _drives_of_type(5)
 
 
 def burn_disc_image(iso_path, drive):
@@ -891,7 +1023,7 @@ class DvdMaker:
                     f"one DVD. The most that fits is about {format_duration(dvd_max_seconds())}.")
             args = [self.ffmpeg, "-y", "-hide_banner", "-nostdin", "-loglevel", "error",
                     "-i", "show.mp4"]
-            if not show.music:      # DVD players expect a sound track, so add a silent one
+            if media_duration(show_mp4) is None:   # DVD players expect a sound track, so add a silent one
                 args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest"]
             args += ["-vf", "scale=720:480:flags=lanczos,setsar=32/27",
                      "-target", "ntsc-dvd", "-aspect", "16:9",

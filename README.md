@@ -39,7 +39,12 @@ A large-print, step-by-step PDF guide with pictures is included:
 
 - **Make a DVD** that plays in a TV DVD player (NTSC). The app makes a disc image and
   opens Windows' own disc burner. Up to about 3½ hours fits on one disc.
+- **Copy to thumb drive** with one click when the video is ready.
+- **Undo** takes back changes to the photos and songs.
 - **Save my slideshow** keeps the photo list and settings in a small `.slideshow` file to finish later.
+  If photos have moved or a thumb drive is unplugged, the app helps find them.
+- **Help** opens the step-by-step guide.
+- Fits small laptop screens and Windows scaling up to 150%.
 
 Your photos are never changed or deleted.
 
@@ -68,6 +73,7 @@ Tests:
 .\.venv\Scripts\python.exe tests\test_app.py
 .\.venv\Scripts\python.exe tests\test_formats.py
 .\.venv\Scripts\python.exe tests\test_dvd.py
+.\.venv\Scripts\python.exe tests\test_v11.py
 ```
 
 | File | What it is |
@@ -82,3 +88,4 @@ Problems are logged to `%LOCALAPPDATA%\SlideshowMadeSimple\error.log`.
 ## License
 
 GPL-3.0. The .exe includes FFmpeg, dvdauthor and mkisofs, which are GPL software.
+[THIRD_PARTY.md](THIRD_PARTY.md) lists everything included and where to get its source code.

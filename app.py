@@ -1,16 +1,20 @@
 """
 app.py - the Slideshow Made Simple window. Start the app by running this file.
 
-The window has three areas:
-  - Top bar:  Add Photos, Add Music, Open Project, Save Project
-  - Middle:   the photo grid (drag to reorder, rotate, remove)
-  - Bottom:   music list, timing, fade and file-type settings, Preview, Export, Make DVD
+The window has four areas:
+  - Top bar:  Undo, open / save a slideshow, Help, and a line saying what to do next
+  - Step 1:   the photo grid (drag to reorder, rotate, remove)
+  - Step 2:   the music list
+  - Step 3:   timing, preview, save the video, make a DVD, more settings
+On a small screen everything is drawn a little smaller so it still fits.
 
 The real video work happens in engine.py. Slow jobs (making thumbnails,
 exporting) run in background threads so the window never freezes.
 """
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,21 +23,39 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QImage, QKeySequence,
-                           QPainter, QPixmap, QTransform, QValidator)
+                           QPainter, QPixmap, QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
                                QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QFormLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QListView,
+                               QHBoxLayout, QLabel, QListView,
                                QListWidget, QListWidgetItem, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton,
-                               QRadioButton, QSizePolicy,
+                               QRadioButton, QScrollArea,
                                QVBoxLayout, QWidget)
 
 import engine
 
 APP_NAME = "Slideshow Made Simple"
+GUIDE_FILE = "Slideshow Made Simple - Step by Step Guide.pdf"
+UNDO_STEPS = 50
 THUMB = 190                                    # thumbnail size in pixels
 PHOTO_ROLE = Qt.ItemDataRole.UserRole          # where each item keeps its data
 MUSIC_ROLE = Qt.ItemDataRole.UserRole
+
+
+def ask(parent, text, buttons, icon=QMessageBox.Icon.Question):
+    """Show a message with our own plainly worded buttons. Returns the number of the
+    one clicked. The last button is the safe one: closing the box counts as clicking it."""
+    box = QMessageBox(icon, APP_NAME, text, parent=parent)
+    added = [box.addButton(label, QMessageBox.ButtonRole.ActionRole) for label in buttons]
+    box.setDefaultButton(added[0])
+    box.setEscapeButton(added[-1])
+    box.exec()
+    clicked = box.clickedButton()
+    return added.index(clicked) if clicked in added else len(added) - 1
+
+
+def plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
 
 
 # ---------------------------------------------------------------------------
@@ -101,8 +123,9 @@ class ExportWorker(QThread):
     failed = Signal(str)               # message for the user
     cancelled = Signal()
 
-    def __init__(self, project, output_path, preview, dvd=False):
+    def __init__(self, project, output_path, preview, dvd=False, copy_from=None):
         super().__init__()
+        self.copy_from = copy_from     # a finished video to copy to output_path instead
         self.project, self.output_path, self.preview = project, output_path, preview
         self.dvd = dvd                 # True = make a DVD disc image instead of an MP4
         self.maker = None
@@ -115,7 +138,10 @@ class ExportWorker(QThread):
 
     def run(self):
         try:
-            if self.dvd:
+            if self.copy_from:
+                self.maker = engine.FileCopier(self.copy_from, self.output_path,
+                                               progress=self.progress.emit)
+            elif self.dvd:
                 self.maker = engine.DvdMaker(self.project, self.output_path,
                                              progress=self.progress.emit)
             else:
@@ -123,7 +149,8 @@ class ExportWorker(QThread):
                                                    self.preview, progress=self.progress.emit)
             if self.cancel_requested:
                 raise engine.ExportCancelled()
-            skipped = self.maker.run()
+            with engine.keep_awake():
+                skipped = self.maker.run()
             self.succeeded.emit(self.output_path, skipped)
         except engine.ExportCancelled:
             self.cancelled.emit()
@@ -212,14 +239,14 @@ def _number_badge(painter, number):
     painter.drawText(4, 4, width, 38, Qt.AlignmentFlag.AlignCenter, text)
 
 
-def placeholder_icon(number=0):
+def placeholder_icon(number=0, text="Loading…"):
     pix = QPixmap(THUMB, THUMB)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.fillRect(8, 30, THUMB - 16, THUMB - 60, QColor(228, 231, 236))
     p.setPen(QColor(INK_SOFT))
     p.setFont(QFont("Segoe UI", 12))
-    p.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "Loading…")
+    p.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, text)
     _number_badge(p, number)
     p.end()
     return QIcon(pix)
@@ -252,6 +279,7 @@ STYLE = f"""
 * {{ font-family: "Segoe UI"; font-size: 13pt; color: {INK}; }}
 QMainWindow, QDialog, QMessageBox {{ background: #eef1f5; }}
 QFrame#card {{ background: white; border: 1px solid #cfd6df; border-radius: 14px; }}
+QScrollArea, QWidget#right {{ background: transparent; border: none; }}
 QLabel#stepNumber {{
     background: {ACCENT}; color: white; font-size: 16pt; font-weight: bold;
     border-radius: 20px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px; }}
@@ -303,6 +331,26 @@ QToolTip {{ font-size: 12pt; color: {INK}; background: #fffbe6; border: 1px soli
 """
 
 
+def _small_style():
+    """The same look with smaller text and tighter buttons, for small screens."""
+    small = re.sub(r"font-size: (\d+)pt", lambda m: f"font-size: {round(int(m[1]) * 0.85)}pt", STYLE)
+    for normal, tight in (
+            ("padding: 8px 18px; min-height: 34px;", "padding: 3px 12px; min-height: 28px;"),
+            ("padding: 14px 24px;", "padding: 5px 16px;"),
+            ("padding: 9px 18px;", "padding: 5px 14px;"),
+            ("border-radius: 20px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px;",
+             "border-radius: 15px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;"),
+            ("min-width: 50px; max-width: 50px; min-height: 50px; max-height: 50px;",
+             "min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px;"),
+            ("QListWidget#music::item { padding: 8px; }", "QListWidget#music::item { padding: 3px; }")):
+        assert normal in small, normal
+        small = small.replace(normal, tight)
+    return small
+
+
+SMALL_STYLE = _small_style()
+
+
 # ---------------------------------------------------------------------------
 # The main window
 # ---------------------------------------------------------------------------
@@ -322,10 +370,16 @@ class MainWindow(QMainWindow):
         self.generation = 0            # goes up each time a project is opened
         self.opening = False           # True while an opened project is loading
         self._renumber_pending = False
+        self.history = []              # earlier photo and song lists, for Undo
+        self.last_state = ((), ())
+        self._joining_songs = False    # several songs added at once are one Undo step
+        self.fit_wanted = False        # opened slideshow fits its music, but that is missing
+        self.small = None              # True when drawn smaller for a small screen
 
         self.resize(1400, 950)
-        self.setMinimumSize(1100, 760)
+        self.setMinimumSize(960, 560)
         self._build_ui()
+        self._fit_to_screen()
         self._refresh()
         self._set_dirty(False)
 
@@ -337,8 +391,7 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 14, 18, 16)
-        layout.setSpacing(12)
+        self.card_layouts.append(layout)
         head = QHBoxLayout()
         head.setSpacing(12)
         badge = QLabel(str(number))
@@ -357,9 +410,8 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
-        page = QVBoxLayout(central)
-        page.setContentsMargins(20, 12, 20, 14)
-        page.setSpacing(12)
+        self.card_layouts = []
+        page = self.page_layout = QVBoxLayout(central)
 
         # --- Title bar: name of the app, open / save ---------------------------
         top = QHBoxLayout()
@@ -372,20 +424,36 @@ class MainWindow(QMainWindow):
         self.save_btn = QPushButton("Save my slideshow")
         self.save_btn.setToolTip("Keep your photos, order and music so you can come back later")
         self.save_btn.clicked.connect(self.save_project)
-        top.addWidget(self.open_btn)
-        top.addWidget(self.save_btn)
+        self.undo_btn = QPushButton("Undo")
+        self.undo_btn.setToolTip("Take back the last change to your photos or songs")
+        self.undo_btn.clicked.connect(self.undo)
+        self.help_btn = QPushButton("Help")
+        self.help_btn.setToolTip("Open the step-by-step guide")
+        self.help_btn.clicked.connect(self.open_help)
+        for w in (self.undo_btn, self.open_btn, self.save_btn, self.help_btn):
+            top.addWidget(w)
         page.addLayout(top)
 
         save_action = QAction(self)
         save_action.setShortcut(QKeySequence.StandardKey.Save)
         save_action.triggered.connect(self.save_project)
         self.addAction(save_action)
+        undo_action = QAction(self)
+        undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        undo_action.triggered.connect(self.undo)
+        self.addAction(undo_action)
 
         # --- "What to do next" ----------------------------------------------------
         self.next_label = QLabel()
         self.next_label.setObjectName("next")
         self.next_label.setWordWrap(True)
-        page.addWidget(self.next_label)
+        next_row = QHBoxLayout()
+        next_row.addWidget(self.next_label, stretch=1)
+        self.find_btn = QPushButton("Find missing files")
+        self.find_btn.clicked.connect(lambda: self.find_missing())
+        self.find_btn.hide()
+        next_row.addWidget(self.find_btn)
+        page.addLayout(next_row)
 
         columns = QHBoxLayout()
         columns.setSpacing(14)
@@ -422,6 +490,7 @@ class MainWindow(QMainWindow):
 
         self.tools_label = QLabel()
         self.tools_label.setObjectName("soft")
+        self.tools_label.setWordWrap(True)
         photos.addWidget(self.tools_label)
         tools = QHBoxLayout()
         tools.setSpacing(10)
@@ -445,10 +514,16 @@ class MainWindow(QMainWindow):
         right = QVBoxLayout()
         right.setSpacing(14)
         right_widget = QWidget()
+        right_widget.setObjectName("right")
         right_widget.setLayout(right)
-        right_widget.setFixedWidth(560)
         right.setContentsMargins(0, 0, 0, 0)
-        columns.addWidget(right_widget)
+        # On a very small screen this side scrolls, so no button is ever out of reach.
+        self.right_side = QScrollArea()
+        self.right_side.setWidgetResizable(True)
+        self.right_side.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.right_side.setWidget(right_widget)
+        self.right_side.viewport().setAutoFillBackground(False)
+        columns.addWidget(self.right_side)
 
         # --- Step 2 (right, top): music ------------------------------------------------
         self.add_music_btn = QPushButton("＋  Add music")
@@ -458,8 +533,6 @@ class MainWindow(QMainWindow):
         self.music_list.setObjectName("music")
         self.music_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.music_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.music_list.setMinimumHeight(70)
-        self.music_list.setMaximumHeight(104)
         self.music_list.model().rowsMoved.connect(lambda *a: self._changed())
         self.music_list.itemSelectionChanged.connect(self._refresh)
         music.addWidget(self.music_list, stretch=1)
@@ -476,7 +549,6 @@ class MainWindow(QMainWindow):
 
         # --- Step 3 (right, bottom): timing and saving ---------------------------------
         make_card, make = self._card(3, "Make your slideshow")
-        make.setSpacing(10)
         self.seconds_radio = QRadioButton("Each photo shows for:")
         make.addWidget(self.seconds_radio)
         # The value lives in a hidden spin box; people see a big number between − and +.
@@ -499,6 +571,8 @@ class MainWindow(QMainWindow):
         self.plus_btn.setToolTip("Longer")
         self.minus_btn.clicked.connect(self.seconds_spin.stepDown)
         self.plus_btn.clicked.connect(self.seconds_spin.stepUp)
+        for button in (self.minus_btn, self.plus_btn):    # the user has chosen seconds now
+            button.clicked.connect(lambda: setattr(self, "fit_wanted", False))
         timing.addSpacing(34)                  # line up under the radio button's text
         timing.addWidget(self.minus_btn)
         timing.addWidget(self.seconds_display)
@@ -525,7 +599,6 @@ class MainWindow(QMainWindow):
 
         self.export_btn = QPushButton("Save the video")
         self.export_btn.setObjectName("primary")
-        self.export_btn.setMinimumHeight(68)
         self.export_btn.clicked.connect(self.export)
         actions.addWidget(self.export_btn)
         self.hint_label = QLabel()
@@ -559,7 +632,6 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setTextVisible(False)
         self.cancel_btn = QPushButton("Stop")
-        self.cancel_btn.setToolTip("Stop making the video")
         stop_row = QHBoxLayout()
         stop_row.addStretch()
         stop_row.addWidget(self.cancel_btn)
@@ -578,6 +650,35 @@ class MainWindow(QMainWindow):
         self._build_more_settings()
         self.seconds_spin.valueChanged.connect(self._changed)
         self.timing_group.buttonToggled.connect(lambda *a: self._changed())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_to_screen()
+
+    def _fit_to_screen(self):
+        """Use smaller text and spacing when the window is too small for the normal size
+        (small laptops, or Windows set to 150% scaling)."""
+        narrow = self.width() < 1200         # no room for the symbols on these buttons
+        for button, symbol, text in ((self.rotate_left_btn, "⟲  ", "Turn left"),
+                                     (self.rotate_right_btn, "⟳  ", "Turn right"),
+                                     (self.earlier_btn, "◀  ", "Move earlier"),
+                                     (self.remove_btn, "✕  ", "Remove")):
+            button.setText(text if narrow else symbol + text)
+        self.later_btn.setText("Move later" if narrow else "Move later  ▶")
+        small = self.height() < 800 or self.width() < 1400
+        if small == self.small:
+            return
+        self.small = small
+        self.setStyleSheet(SMALL_STYLE if small else STYLE)
+        self.page_layout.setContentsMargins(*((12, 6, 12, 8) if small else (20, 12, 20, 14)))
+        self.page_layout.setSpacing(7 if small else 12)
+        for i, layout in enumerate(self.card_layouts):
+            layout.setContentsMargins(*((14, 7, 14, 8) if small else (18, 10, 18, 11)))
+            layout.setSpacing(6 if small else 8 if i == 2 else 12)
+        self.right_side.setFixedWidth(490 if small else 560)
+        self.music_list.setMinimumHeight(48)
+        self.music_list.setMaximumHeight(70 if small else 104)
+        self.export_btn.setMinimumHeight(48 if small else 68)
 
     def _build_more_settings(self):
         """The settings most people never need, kept in their own window."""
@@ -633,6 +734,9 @@ class MainWindow(QMainWindow):
         close.setObjectName("primary")
         close.clicked.connect(self.more_dialog.accept)
         row = QHBoxLayout()
+        version = QLabel(f"{APP_NAME} {engine.VERSION}")
+        version.setObjectName("soft")
+        row.addWidget(version)
         row.addStretch()
         row.addWidget(close)
         outer.addLayout(row)
@@ -669,6 +773,11 @@ class MainWindow(QMainWindow):
     def music_seconds(self):
         return sum(item.data(MUSIC_ROLE)["seconds"] for item in self.music_items())
 
+    def missing_count(self):
+        """(photos, songs) in the list that can't be found at the moment."""
+        return (sum(bool(i.data(PHOTO_ROLE).get("missing")) for i in self.photo_items()),
+                sum(bool(i.data(MUSIC_ROLE).get("missing")) for i in self.music_items()))
+
     def current_settings(self):
         return engine.Settings(
             seconds_per_photo=self.seconds_spin.value(),
@@ -681,18 +790,24 @@ class MainWindow(QMainWindow):
             dvd_loop=self.dvd_loop_check.isChecked())
 
     def current_project(self, only_loaded=False):
+        """Everything in the window. only_loaded leaves out files that can't be found."""
         photos = []
         for item in self.photo_items():
             data = item.data(PHOTO_ROLE)
             if only_loaded and data["id"] not in self.thumbs:
                 continue
             photos.append(engine.Photo(data["path"], data["rotation"]))
-        music = [item.data(MUSIC_ROLE)["path"] for item in self.music_items()]
-        return engine.Project(photos, music, self.current_settings())
+        music = [item.data(MUSIC_ROLE)["path"] for item in self.music_items()
+                 if not (only_loaded and item.data(MUSIC_ROLE).get("missing"))]
+        settings = self.current_settings()
+        if self.fit_wanted and not only_loaded:      # saving: don't forget this choice
+            settings.fit_to_music = True
+        return engine.Project(photos, music, settings)
 
     # -- keeping labels and buttons up to date ---------------------------------
 
     def _changed(self, *args):
+        self._track()
         self._set_dirty(True)
         self._refresh()
 
@@ -703,12 +818,59 @@ class MainWindow(QMainWindow):
         name = os.path.basename(self.project_path) if self.project_path else "Untitled"
         self.setWindowTitle(f"{name}{' *' if dirty else ''} — {APP_NAME}")
 
+    # -- undo --------------------------------------------------------------------
+
+    def _state(self):
+        """The photo and song lists as plain values, so two moments can be compared."""
+        photos = tuple((d["id"], d["path"], d["rotation"], bool(d.get("missing")), bool(d.get("keep")))
+                       for d in (item.data(PHOTO_ROLE) for item in self.photo_items()))
+        songs = tuple((d["path"], d["seconds"], bool(d.get("missing")))
+                      for d in (item.data(MUSIC_ROLE) for item in self.music_items()))
+        return photos, songs
+
+    def _track(self, join=False):
+        """Remember how the lists were before the latest change. join: this change
+        belongs with the one before it."""
+        state = self._state()
+        if state == self.last_state:
+            return
+        if not self.opening and not join:
+            self.history.append(self.last_state)
+            del self.history[:-UNDO_STEPS]
+        self.last_state = state
+
+    def _forget_history(self):
+        self.history = []
+        self.last_state = self._state()
+
+    def undo(self):
+        if self.worker:
+            return
+        self._track()                  # include a drag that has only just finished
+        if not self.history:
+            return
+        photos, songs = self.last_state = self.history.pop()
+        scroll = self.grid.verticalScrollBar().value()
+        self.grid.clear()
+        for photo_id, path, rotation, missing, keep in photos:
+            self._add_photo_item({"id": photo_id, "path": path, "rotation": rotation,
+                                  "missing": missing, "keep": keep})
+        self.music_list.clear()
+        for path, seconds, missing in songs:
+            self._add_song_item(path, seconds, missing)
+        self._renumber()
+        self.grid.doItemsLayout()
+        self.grid.verticalScrollBar().setValue(scroll)
+
     def _loading(self):
         return any(loader.isRunning() for loader in self.loaders)
 
     def _refresh(self):
         count = self.grid.count()
-        has_music = self.music_list.count() > 0
+        lost_photos, lost_songs = self.missing_count()
+        playable = count - lost_photos
+        total_music = self.music_seconds()
+        has_music = total_music > 0
         busy = self.worker is not None
         loading = self._loading()
         selected = len(self.grid.selectedItems())
@@ -726,20 +888,19 @@ class MainWindow(QMainWindow):
 
         # Counts and totals
         self.photo_count_label.setText(
-            f"{count} photo{'' if count == 1 else 's'}" if count else "")
-        total_music = self.music_seconds()
+            plural(count, "photo") if count else "")
         songs = self.music_list.count()
         self.music_total_label.setText(
             f"{songs} song{'' if songs == 1 else 's'} · {engine.format_duration(total_music)} total"
-            if has_music else "No music yet. The video will be silent.")
+            if songs else "No music yet. The video will be silent.")
 
         # Summary line
         settings = self.current_settings()
-        if count:
-            each = engine.seconds_per_photo(count, settings, total_music)
-            length = engine.slideshow_seconds(count, settings, total_music)
+        length = engine.slideshow_seconds(playable, settings, total_music)
+        if playable:
+            each = engine.seconds_per_photo(playable, settings, total_music)
             each_text = f"{each:.1f}".rstrip("0").rstrip(".")
-            text = (f"{count} photo{'' if count == 1 else 's'} · {each_text} seconds each · "
+            text = (f"{plural(playable, 'photo')} · {each_text} seconds each · "
                     f"{engine.format_duration(length)} long")
             if settings.fit_to_music and each < engine.MIN_SECONDS_PER_PHOTO:
                 text = f"Too many photos for this music ({each:.2f} seconds each)"
@@ -748,6 +909,8 @@ class MainWindow(QMainWindow):
             self.summary_label.setText("No photos yet")
 
         # Buttons
+        self.undo_btn.setEnabled(bool(self.history) and not busy)
+        self.grid.setDragEnabled(not busy)
         for w in (self.rotate_left_btn, self.rotate_right_btn, self.remove_btn):
             w.setEnabled(selected > 0 and not busy)
         for w in (self.earlier_btn, self.later_btn):
@@ -758,7 +921,7 @@ class MainWindow(QMainWindow):
             f"{selected} photo{'' if selected == 1 else 's'} picked — use these buttons:")
         self.sort_btn.setEnabled(count > 1 and not busy)
         self.remove_music_btn.setEnabled(bool(self.music_list.selectedItems()) and not busy)
-        can_export = count > 0 and not busy
+        can_export = playable > 0 and not busy
         for w in (self.export_btn, self.preview_btn, self.dvd_btn):
             w.setEnabled(can_export)
         fmt = engine.VIDEO_FORMATS[self.format_combo.currentData()]
@@ -772,26 +935,56 @@ class MainWindow(QMainWindow):
             self.hint_label.setText("Still loading photos…")
         else:
             self.hint_label.setText("")
-        self.hint_label.setVisible(bool(self.hint_label.text()))
+        # One line of space for both: with no photos the hint replaces the summary, and
+        # while loading the yellow box already says so.
+        self.hint_label.setVisible(count == 0)
+        self.summary_label.setVisible(count > 0)
         for w in (self.add_photos_btn, self.add_folder_btn, self.add_music_btn, self.open_btn,
                   self.save_btn, self.seconds_radio, self.more_btn):
             w.setEnabled(not busy)
 
         # What to do next, in plain words
-        if busy:
+        self.find_btn.setVisible(bool(lost_photos or lost_songs) and not busy and not loading)
+        if busy and self.worker.copy_from:
+            nxt = "Please wait — your video is being copied. <b>Don't unplug the thumb drive yet.</b>"
+        elif busy:
             nxt = ("Please wait — your video is being made. This can take a few minutes. "
                    "You can keep using the computer.")
         elif loading:
             nxt = "Loading your photos… one moment."
+        elif lost_photos or lost_songs:
+            nxt = (f"<b>{self._missing_text(lost_photos, lost_songs)} can't be found.</b> If they are "
+                   f"on a thumb drive, plug it in, then click “Find missing files”.")
         elif count == 0:
             nxt = "<b>Start here:</b> click  <b>“＋ Add photos”</b>  to choose your pictures."
         elif not has_music:
             nxt = ("<b>Next:</b> drag the photos into the order you like. Then add music in "
                    "step 2, or skip straight to step 3.")
         else:
-            nxt = ("<b>All set!</b> Click  <b>“Save the video”</b>  in step 3. "
-                   "You can watch a preview first.")
+            nxt = self._music_advice(playable, settings, length, total_music) or (
+                "<b>All set!</b> Click  <b>“Save the video”</b>  in step 3. "
+                "You can watch a preview first.")
         self.next_label.setText(nxt)
+
+    @staticmethod
+    def _missing_text(photos, songs):
+        return " and ".join(plural(n, word) for n, word in ((photos, "photo"), (songs, "song")) if n)
+
+    @staticmethod
+    def _music_advice(count, settings, length, music):
+        """Say so when the music and the photos don't last equally long ('' = fine)."""
+        if settings.fit_to_music or abs(music - length) <= 5:
+            return ""
+        photos_time, music_time = engine.format_duration(length), engine.format_duration(music)
+        if music > length:
+            text = (f"<b>All set!</b> The music ({music_time}) is longer than the photos "
+                    f"({photos_time}), so it will fade out early.")
+        else:
+            text = (f"<b>All set!</b> The music ({music_time}) is shorter than the photos "
+                    f"({photos_time}), so it will play again.")
+        if 2 <= music / count <= 15:       # only suggest it when the result is watchable
+            text += " To match them, pick “just long enough for the music”."
+        return text
 
     def _order_changed(self, *args):
         """Photos were added, removed or dragged: renumber them (once)."""
@@ -815,7 +1008,8 @@ class MainWindow(QMainWindow):
         image = self.thumbs.get(data["id"])
         number = data.get("number", 0)
         item.setIcon(thumbnail_icon(image, data["rotation"], number) if image is not None
-                     else placeholder_icon(number))
+                     else placeholder_icon(number, "Can't find\nthis photo" if data.get("missing")
+                                           else "Loading…"))
 
     # -- photos ---------------------------------------------------------------
 
@@ -829,7 +1023,7 @@ class MainWindow(QMainWindow):
             self, "Add photos", self._last_folder("photo_folder"), f"Photos ({exts})")
         if paths:
             self.settings_store.setValue("photo_folder", os.path.dirname(paths[0]))
-            self.add_photos([engine.Photo(p) for p in sorted(paths, key=engine.natural_sort_key)])
+            self._add_chosen(paths)
 
     def add_photo_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -843,24 +1037,63 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME,
                                     "That folder has no JPG, PNG or HEIC photos in it.")
             return
-        self.add_photos([engine.Photo(p) for p in sorted(paths, key=engine.natural_sort_key)])
+        self._add_chosen(paths)
 
-    def add_photos(self, photos, mark_dirty=True):
-        """Put photos in the grid now; their thumbnails arrive in the background."""
+    def _add_chosen(self, paths):
+        """Add photos the user picked, asking first about any that are already there."""
+        same = lambda p: os.path.normcase(os.path.normpath(p))  # noqa: E731
+        have = {same(item.data(PHOTO_ROLE)["path"]) for item in self.photo_items()}
+        repeats = [p for p in paths if same(p) in have]
+        if repeats:
+            one = len(repeats) == 1
+            if ask(self, f"{plural(len(repeats), 'photo')} you picked "
+                         f"{'is' if one else 'are'} already in the slideshow.",
+                   ["Show again" if one else "Show them again",
+                    "Leave it out" if one else "Leave them out"]) == 1:
+                paths = [p for p in paths if same(p) not in have]
+        if paths:
+            self.add_photos([engine.Photo(p) for p in sorted(paths, key=engine.natural_sort_key)])
+
+    def _add_photo_item(self, data):
+        item = QListWidgetItem("")
+        item.setData(PHOTO_ROLE, data)
+        item.setToolTip(data["path"])
+        self.grid.addItem(item)
+        self._update_icon(item)
+
+    def _add_song_item(self, path, seconds, missing=False):
+        item = QListWidgetItem()
+        self._fill_song_item(item, path, seconds, missing)
+        self.music_list.addItem(item)
+
+    @staticmethod
+    def _fill_song_item(item, path, seconds, missing):
+        name = os.path.basename(path)
+        item.setText(f"Can't find:  {name}" if missing else
+                     f"{name}  —  {engine.format_duration(seconds)}")
+        item.setData(MUSIC_ROLE, {"path": path, "seconds": seconds, "missing": missing})
+        item.setToolTip(path)
+
+    def add_photos(self, photos, mark_dirty=True, project_path=None):
+        """Put photos in the grid now; their thumbnails arrive in the background.
+
+        project_path: set when these come from a saved slideshow. Photos that can't be
+        found then stay in the grid, so saving again never loses them."""
         jobs = []
-        icon = placeholder_icon()
         for photo in photos:
             if os.path.splitext(photo.path)[1].lower() not in engine.PHOTO_EXTENSIONS:
                 self.load_failures.append(photo.path)
                 continue
             photo_id = self.next_id
             self.next_id += 1
-            item = QListWidgetItem(icon, "")
-            item.setData(PHOTO_ROLE, {"id": photo_id, "path": photo.path,
-                                      "rotation": photo.rotation % 360})
-            item.setToolTip(photo.path)
-            self.grid.addItem(item)
-            jobs.append((photo_id, photo.path))
+            path = photo.path
+            if project_path:
+                path = engine.find_moved_file(path, project_path)
+            self._add_photo_item({"id": photo_id, "path": path or photo.path,
+                                  "rotation": photo.rotation % 360,
+                                  "missing": path is None, "keep": project_path is not None})
+            if path:
+                jobs.append((photo_id, path))
         if jobs:
             self._start_loader(ThumbnailLoader(jobs))
         if mark_dirty:
@@ -894,8 +1127,77 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     def _finish_opening(self):
-        if not self._loading():
+        if self.opening and not self._loading():
             self.opening = False
+            self._forget_history()
+            self._refresh()
+            if any(self.missing_count()):
+                self.find_missing()
+
+    # -- photos and songs of a saved slideshow that can't be found ----------------
+
+    def find_missing(self):
+        """Help the user find files that were moved or are on an unplugged drive."""
+        first = "{} can't be found."
+        while any(self.missing_count()):
+            photos, songs = self.missing_count()
+            text = first.format(self._missing_text(photos, songs))
+            choice = ask(
+                self, f"{text}\n\nIf they are on a thumb drive, plug it in now and click “Look "
+                      f"again”. If they were moved, click “Show me the folder”.\n\nThey stay in "
+                      f"your slideshow either way, but the video is made without them until "
+                      f"they are found.",
+                ["Look again", "Show me the folder", "Carry on without them"],
+                QMessageBox.Icon.Warning)
+            if choice == 2:
+                return
+            if choice == 0:
+                lookup = lambda p: engine.find_moved_file(p, self.project_path or p)  # noqa: E731
+            else:
+                folder = QFileDialog.getExistingDirectory(
+                    self, "Pick the folder they are in now", self._last_folder("photo_folder"))
+                if not folder:
+                    continue
+                lost = [i.data(PHOTO_ROLE) for i in self.photo_items()] + \
+                       [i.data(MUSIC_ROLE) for i in self.music_items()]
+                names = [os.path.basename(d["path"]) for d in lost if d.get("missing")]
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    found = engine.find_in_folder(folder, names)
+                finally:
+                    QApplication.restoreOverrideCursor()
+                lookup = lambda p: found.get(os.path.basename(p).lower())  # noqa: E731
+            if self._relink(lookup):
+                return                 # any still missing are shown in the yellow box
+            first = "Sorry, {} still can't be found."
+
+    def _relink(self, lookup):
+        """Point missing items at the files `lookup` finds. Returns how many it found."""
+        jobs, songs = [], 0
+        for item in self.photo_items():
+            data = item.data(PHOTO_ROLE)
+            path = lookup(data["path"]) if data.get("missing") else None
+            if path:
+                data.update(path=path, missing=False)
+                item.setData(PHOTO_ROLE, data)
+                item.setToolTip(path)
+                self._update_icon(item)
+                jobs.append((data["id"], path))
+        for item in self.music_items():
+            data = item.data(MUSIC_ROLE)
+            path = lookup(data["path"]) if data.get("missing") else None
+            seconds = engine.media_duration(path) if path else None
+            if seconds:
+                self._fill_song_item(item, path, seconds, False)
+                songs += 1
+        if jobs or songs:
+            self._forget_history()
+            self._set_dirty(True)
+            self._use_fit_if_wanted()
+            if jobs:
+                self._start_loader(ThumbnailLoader(jobs))
+            self._refresh()
+        return len(jobs) + songs
 
     def _report_failures(self):
         if not self.load_failures:
@@ -917,6 +1219,8 @@ class MainWindow(QMainWindow):
         return None
 
     def _thumbnail_ready(self, photo_id, image):
+        if not self._from_current(self.sender()):
+            return
         self.thumbs[photo_id] = image
         item = self._find_photo_item(photo_id)
         if item:
@@ -925,12 +1229,25 @@ class MainWindow(QMainWindow):
     def _thumbnail_failed(self, photo_id, path):
         if not self._from_current(self.sender()):
             return
-        self.load_failures.append(path)
         item = self._find_photo_item(photo_id)
+        if item and item.data(PHOTO_ROLE).get("keep"):     # from a saved slideshow: keep its place
+            data = item.data(PHOTO_ROLE)
+            data["missing"] = True
+            item.setData(PHOTO_ROLE, data)
+            self._update_icon(item)
+            self._forget_history()
+            return
+        self.load_failures.append(path)
+        # Undo must not bring a broken photo back.
+        without = lambda st: (tuple(p for p in st[0] if p[0] != photo_id), st[1])  # noqa: E731
+        self.history = [without(state) for state in self.history]
+        self.last_state = without(self.last_state)
         if item:
             self.grid.takeItem(self.grid.row(item))
 
     def rotate_photos(self, degrees):
+        if self.worker:
+            return
         for item in self.grid.selectedItems():
             data = item.data(PHOTO_ROLE)
             data["rotation"] = (data["rotation"] + degrees) % 360
@@ -940,8 +1257,9 @@ class MainWindow(QMainWindow):
         self._changed()
 
     def remove_photos(self):
-        for item in self.grid.selectedItems():
-            self.thumbs.pop(item.data(PHOTO_ROLE)["id"], None)
+        if self.worker:
+            return
+        for item in self.grid.selectedItems():       # (thumbnails are kept for Undo)
             self.grid.takeItem(self.grid.row(item))
         self._changed()
 
@@ -975,21 +1293,24 @@ class MainWindow(QMainWindow):
             self.add_music_files(paths)
 
     def add_music_files(self, paths):
+        self._joining_songs = False
         self._start_loader(MusicLoader(paths))
         self._set_dirty(True)
 
     def _music_ready(self, path, seconds):
         if not self._from_current(self.sender()):
             return
-        name = os.path.basename(path)
-        item = QListWidgetItem(f"{name}  —  {engine.format_duration(seconds)}")
-        item.setData(MUSIC_ROLE, {"path": path, "seconds": seconds})
-        item.setToolTip(path)
-        self.music_list.addItem(item)
+        self._add_song_item(path, seconds)
+        self._track(join=self._joining_songs)
+        self._joining_songs = True
         self._refresh()
 
     def _music_failed(self, path):
-        if self._from_current(self.sender()):
+        if not self._from_current(self.sender()):
+            return
+        if self.opening:               # from a saved slideshow: keep its place in the list
+            self._add_song_item(path, 0.0, missing=True)
+        else:
             self.load_failures.append(path)
 
     def remove_music(self):
@@ -1001,12 +1322,16 @@ class MainWindow(QMainWindow):
 
     def save_project(self):
         """Save to the current file, or ask where if it was never saved."""
+        if self._loading():            # songs join the list only when they have loaded
+            QMessageBox.information(self, APP_NAME, "One moment — your photos and music are still "
+                                                    "loading. Please try again in a few seconds.")
+            return False
         if not self.project_path:
             return self.save_project_as()
         try:
             self.current_project().save(self.project_path)
         except OSError as e:
-            QMessageBox.critical(self, APP_NAME, f"The project could not be saved:\n{e}")
+            QMessageBox.critical(self, APP_NAME, f"Your slideshow could not be saved:\n{e}")
             return False
         self._set_dirty(False)
         return True
@@ -1014,7 +1339,7 @@ class MainWindow(QMainWindow):
     def save_project_as(self):
         start = os.path.join(self._last_folder("project_folder"), "My slideshow.slideshow")
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save project", start, f"Slideshow project (*{engine.PROJECT_EXTENSION})")
+            self, "Save my slideshow", start, f"Saved slideshow (*{engine.PROJECT_EXTENSION})")
         if not path:
             return False
         if not path.lower().endswith(engine.PROJECT_EXTENSION):
@@ -1027,21 +1352,17 @@ class MainWindow(QMainWindow):
         """Ask to save unsaved changes. False means the user pressed Cancel."""
         if not self.dirty or self.grid.count() == 0:
             return True
-        answer = QMessageBox.question(
-            self, APP_NAME, "Save the changes to this slideshow first?",
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
-            QMessageBox.StandardButton.Cancel)
-        if answer == QMessageBox.StandardButton.Save:
-            return self.save_project()
-        return answer == QMessageBox.StandardButton.Discard
+        answer = ask(self, "Do you want to save your slideshow first?\n\nIf you don't, your latest "
+                           "changes will be lost.", ["Save", "Don't save", "Go back"])
+        return self.save_project() if answer == 0 else answer == 1
 
     def open_project(self, path=None):
         if not self._ok_to_discard():
             return
         if not path:
             path, _ = QFileDialog.getOpenFileName(
-                self, "Open project", self._last_folder("project_folder"),
-                f"Slideshow project (*{engine.PROJECT_EXTENSION})")
+                self, "Open a saved slideshow", self._last_folder("project_folder"),
+                f"Saved slideshow (*{engine.PROJECT_EXTENSION})")
             if not path:
                 return
         try:
@@ -1067,34 +1388,33 @@ class MainWindow(QMainWindow):
         self.resolution_combo.setCurrentIndex(max(0, self.resolution_combo.findData(s.resolution)))
         self.format_combo.setCurrentIndex(max(0, self.format_combo.findData(s.video_format)))
         self.dvd_loop_check.setChecked(bool(s.dvd_loop))
-        self._fit_after_music_load = s.fit_to_music
+        self.fit_wanted = bool(s.fit_to_music and project.music)
         self.seconds_radio.setChecked(True)
 
-        missing = [p.path for p in project.photos if not os.path.isfile(p.path)]
-        missing += [m for m in project.music if not os.path.isfile(m)]
-        self.load_failures += missing
-        self.add_photos([p for p in project.photos if os.path.isfile(p.path)], mark_dirty=False)
-        songs = [m for m in project.music if os.path.isfile(m)]
+        self.add_photos(project.photos, mark_dirty=False, project_path=path)
+        songs = [engine.find_moved_file(m, path) or m for m in project.music]
         if songs:
             loader = MusicLoader(songs)
             loader.finished.connect(self._after_project_music)
             self._start_loader(loader)
         self.project_path = path
-        self.dirty = False
         self._set_dirty(False)
         if not self._loading():
             QTimer.singleShot(0, self._finish_opening)
             self._report_failures()
 
     def _after_project_music(self):
-        """Music from an opened project has loaded: turn "Fit to music" back on."""
-        if not self._from_current(self.sender()):
-            return
-        if getattr(self, "_fit_after_music_load", False) and self.music_list.count():
-            self._refresh()                       # enables the "Fit to music" button
+        """Music from an opened slideshow has loaded."""
+        if self._from_current(self.sender()):
+            self._use_fit_if_wanted()
+            self._refresh()
+
+    def _use_fit_if_wanted(self):
+        """Turn "just long enough for the music" back on once there is music to fit."""
+        if self.fit_wanted and self.music_seconds() > 0:
+            self.fit_wanted = False
+            self._refresh()                       # enables the button
             self.fit_radio.setChecked(True)
-        self._fit_after_music_load = False
-        self._refresh()
 
     # -- export ------------------------------------------------------------------------
 
@@ -1112,8 +1432,9 @@ class MainWindow(QMainWindow):
         if each < engine.MIN_SECONDS_PER_PHOTO:
             QMessageBox.warning(
                 self, APP_NAME,
-                f"With \"Fit to music\", each photo would only show for {each:.2f} seconds. "
-                f"Add more music, remove some photos, or choose seconds per photo instead.")
+                f"To fit the music, each photo would only show for {each:.2f} seconds. "
+                f"Add more music, remove some photos, or choose how many seconds each "
+                f"photo shows.")
             return None
         return project
 
@@ -1131,10 +1452,8 @@ class MainWindow(QMainWindow):
         if not project:
             return
         if not project.music:
-            answer = QMessageBox.question(
-                self, APP_NAME, "No music has been added. Export a silent video?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
+            if ask(self, "There is no music. Do you want to make a silent video?",
+                   ["Yes, make it without music", "Go back"]) == 1:
                 return
 
         fmt = engine.VIDEO_FORMATS[project.settings.video_format]
@@ -1153,12 +1472,8 @@ class MainWindow(QMainWindow):
 
         warnings = engine.preflight_warnings(project, path, self.music_seconds())
         if warnings:
-            box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME,
-                              "Before you export:\n\n" + "\n\n".join(warnings), parent=self)
-            go = box.addButton("Export anyway", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton(QMessageBox.StandardButton.Cancel)
-            box.exec()
-            if box.clickedButton() is not go:
+            if ask(self, "Before you save the video:\n\n" + "\n\n".join(warnings),
+                   ["Save it anyway", "Go back"], QMessageBox.Icon.Warning) == 1:
                 return
         self._start_worker(project, path, preview=False)
 
@@ -1178,10 +1493,8 @@ class MainWindow(QMainWindow):
                 f"shorten the time per photo.")
             return
         if not project.music:
-            answer = QMessageBox.question(
-                self, APP_NAME, "No music has been added. Make a silent DVD?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
+            if ask(self, "There is no music. Do you want to make a silent DVD?",
+                   ["Yes, make it without music", "Go back"]) == 1:
                 return
 
         start_name = "Slideshow DVD.iso"
@@ -1200,14 +1513,9 @@ class MainWindow(QMainWindow):
         need = int(engine.DVD_BYTES * 2.5)
         free = engine.free_bytes(tempfile.gettempdir())
         if free is not None and free < need:
-            box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME,
-                              f"Making a DVD can need up to {need / 1024 ** 3:.0f} GB of working "
-                              f"space on the C: drive, and {free / 1024 ** 3:.1f} GB is free.",
-                              parent=self)
-            go = box.addButton("Make it anyway", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton(QMessageBox.StandardButton.Cancel)
-            box.exec()
-            if box.clickedButton() is not go:
+            if ask(self, f"Making a DVD can need up to {need / 1024 ** 3:.0f} GB of working "
+                         f"space on the C: drive, and {free / 1024 ** 3:.1f} GB is free.",
+                   ["Make it anyway", "Go back"], QMessageBox.Icon.Warning) == 1:
                 return
         self._start_worker(project, path, preview=False, dvd=True)
 
@@ -1221,26 +1529,87 @@ class MainWindow(QMainWindow):
             text = ("The DVD disc image is ready, but no DVD burner was found.\n\n"
                     "Plug in your USB DVD burner and put in a blank DVD-R or DVD+R. Then "
                     "right-click the .iso file and choose \"Burn disc image\".")
-        box = QMessageBox(QMessageBox.Icon.Information, APP_NAME,
-                          text + f"\n\n{path}" + self._skipped_text(skipped), parent=self)
-        burn_btn = box.addButton("Burn DVD", QMessageBox.ButtonRole.AcceptRole) if drives else None
-        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if burn_btn is not None and box.clickedButton() is burn_btn:
+        buttons = (["Burn DVD"] if drives else []) + ["Open folder", "Close"]
+        choice = buttons[ask(self, text + f"\n\n{path}" + self._skipped_text(skipped), buttons,
+                             QMessageBox.Icon.Information)]
+        if choice == "Burn DVD":
             engine.burn_disc_image(path, drives[0])
-        elif box.clickedButton() is open_btn:
-            subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+        elif choice == "Open folder":
+            self._show_in_folder(path)
 
-    def _start_worker(self, project, path, preview, dvd=False):
-        self.worker = ExportWorker(project, path, preview, dvd)
+    @staticmethod
+    def _show_in_folder(path):
+        subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+
+    # -- copying the finished video to a thumb drive ------------------------------------
+
+    def copy_to_thumb_drive(self, video):
+        """Pick a thumb drive, check the video fits, and copy it. False = went back."""
+        while not (drives := engine.thumb_drives()):
+            if ask(self, "Plug your thumb drive into the computer and wait a few seconds.\n\n"
+                         "Then click “It's plugged in”.", ["It's plugged in", "Go back"]) == 1:
+                return False
+        names = [f"{name or 'Thumb drive'} ({drive})" for drive, name in drives]
+        pick = 0
+        if len(drives) > 1:
+            pick = ask(self, "Which thumb drive do you want to use?", names + ["Go back"])
+            if pick == len(drives):
+                return False
+        root = drives[pick][0] + "\\"
+        target = os.path.join(root, os.path.basename(video))
+        size, free = os.path.getsize(video), engine.free_bytes(root)
+        if engine.drive_file_system(root).upper().startswith("FAT") and size > engine.FAT32_LIMIT:
+            problem = ("This video is too big for this kind of thumb drive, which can't hold files "
+                       "over 4 GB. Open “More settings…”, choose “HD 720p” as the picture size, "
+                       "and save the video again.")
+        elif free is not None and free < size + 1_000_000:
+            problem = (f"There isn't enough room on {names[pick]}. The video needs "
+                       f"{size / 1024 ** 2:,.0f} MB and {free / 1024 ** 2:,.0f} MB is free.\n\n"
+                       f"Delete something from the thumb drive, or use another one.")
+        else:
+            problem = ""
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+            return False
+        if os.path.exists(target) and ask(
+                self, f"There is already a “{os.path.basename(video)}” on {names[pick]}.",
+                ["Replace it with the new one", "Go back"]) == 1:
+            return False
+        self._when_idle(lambda: self._start_worker(None, target, preview=False, copy_from=video))
+        return True
+
+    def _when_idle(self, action):
+        """Run `action` once the job that has just finished is completely done."""
+        if self.worker is None:
+            action()
+        else:
+            QTimer.singleShot(50, lambda: self._when_idle(action))
+
+    def open_help(self):
+        """Open the PDF guide (a copy, because the app's own files vanish when it closes)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        source = os.path.join(getattr(sys, "_MEIPASS", here), GUIDE_FILE)
+        copy = os.path.join(os.path.dirname(log_path()), GUIDE_FILE)
+        try:
+            try:
+                shutil.copyfile(source, copy)
+            except OSError:
+                if not os.path.isfile(copy):     # (it may just be open in a reader already)
+                    raise
+            os.startfile(copy)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"The guide could not be opened:\n{e}")
+
+    def _start_worker(self, project, path, preview, dvd=False, copy_from=None):
+        self.worker = ExportWorker(project, path, preview, dvd, copy_from)
         self.worker.progress.connect(self._on_progress)
         self.worker.succeeded.connect(self._on_success)
         self.worker.failed.connect(self._on_failure)
         self.worker.cancelled.connect(self._on_cancelled)
         self.worker.finished.connect(self._on_worker_finished)
         self.progress_bar.setValue(0)
-        self.progress_label.setText("Making a preview…" if preview else
+        self.progress_label.setText("Copying…" if copy_from else
+                                    "Making a preview…" if preview else
                                     "Making your DVD…" if dvd else "Making your video…")
         self.cancel_btn.setEnabled(True)
         self.actions_panel.hide()
@@ -1251,7 +1620,7 @@ class MainWindow(QMainWindow):
     def cancel_export(self):
         if self.worker:
             self.cancel_btn.setEnabled(False)
-            self.progress_label.setText("Cancelling…")
+            self.progress_label.setText("Stopping…")
             self.worker.cancel()
 
     def _on_progress(self, fraction, message):
@@ -1266,6 +1635,11 @@ class MainWindow(QMainWindow):
         return f"\n\nThese files were left out:\n{names}"
 
     def _on_success(self, path, skipped):
+        if self.worker.copy_from:
+            QMessageBox.information(
+                self, APP_NAME, f"Your video is on the thumb drive.\n\n{path}\n\nYou can take the "
+                                f"thumb drive out and plug it into the TV or projector.")
+            return
         if self.worker.dvd:
             self._dvd_ready(path, skipped)
             return
@@ -1278,26 +1652,30 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, APP_NAME, f"The preview could not be played:\n{e}")
             return
         size_mb = os.path.getsize(path) / 1024 ** 2
-        box = QMessageBox(QMessageBox.Icon.Information, APP_NAME,
-                          f"Your slideshow is ready!\n\n{path}\n({size_mb:,.0f} MB)"
-                          + self._skipped_text(skipped), parent=self)
-        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.AcceptRole)
-        play_btn = box.addButton("Play it", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() is open_btn:
-            subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
-        elif box.clickedButton() is play_btn:
-            os.startfile(path)
+        text = (f"Your slideshow is ready!\n\n{path}\n({size_mb:,.0f} MB)"
+                + self._skipped_text(skipped))
+        buttons = ["Copy to thumb drive", "Play it", "Open folder", "Close"]
+        on_thumb_drive = os.path.splitdrive(path)[0].upper() in [d for d, _ in engine.thumb_drives()]
+        if on_thumb_drive:
+            buttons.remove("Copy to thumb drive")
+        # The message comes back after "Play it", so the video can still be copied.
+        while (choice := buttons[ask(self, text, buttons, QMessageBox.Icon.Information)]) != "Close":
+            if choice == "Play it":
+                try:
+                    os.startfile(path)
+                except OSError as e:
+                    QMessageBox.warning(self, APP_NAME, f"The video could not be played:\n{e}")
+            elif choice == "Open folder":
+                self._show_in_folder(path)
+            elif self.copy_to_thumb_drive(path):
+                return
 
     def _on_failure(self, message):
-        QMessageBox.critical(self, APP_NAME, message + "\n\nYour project is still open.")
+        QMessageBox.critical(self, APP_NAME, message + "\n\nYour slideshow is still open.")
 
     def _on_cancelled(self):
         if not self.worker.preview:
-            what = "DVD" if self.worker.dvd else "Export"
-            QMessageBox.information(self, APP_NAME,
-                                    f"{what} cancelled. The unfinished file was deleted.")
+            QMessageBox.information(self, APP_NAME, "Stopped. The unfinished file was deleted.")
 
     def _on_worker_finished(self):
         self.worker = None
@@ -1309,8 +1687,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.worker:
-            answer = QMessageBox.question(self, APP_NAME, "An export is running. Stop it and quit?")
-            if answer != QMessageBox.StandardButton.Yes:
+            what = "copied" if self.worker.copy_from else "made"
+            if ask(self, f"Your video is still being {what}. Stop it and close?",
+                   ["Stop and close", "Keep going"]) == 1:
+                event.ignore()
+                return
+            if self.worker is None:        # it finished while the question was showing
                 event.ignore()
                 return
             self.worker.cancel()
@@ -1339,7 +1721,7 @@ def show_unexpected_error(kind, value, tb):
     log_error(text)
     QMessageBox.critical(None, APP_NAME,
                          f"Something unexpected went wrong:\n{value}\n\n"
-                         f"Your project is still open. Details were saved to:\n{log_path()}")
+                         f"Your slideshow is still open. Details were saved to:\n{log_path()}")
 
 
 def command_line_export(project_file, output_file):
